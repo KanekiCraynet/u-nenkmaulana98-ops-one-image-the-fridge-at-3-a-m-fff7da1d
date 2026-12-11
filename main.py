@@ -4,17 +4,21 @@
 One frame, one joke: the cake pretends it was never touched. A slice
 is already served on a plate beside it, crumbs on its face, fork
 still warm. The milk stands guard with a flashlight, the pickles and
-eggs witness, the clock says three. Drawn with Pillow at 3x and
-downscaled, so edges stay clean at thumbnail size.
+eggs witness, the clock says three.
+
+Pure standard library: a small signed-distance rasterizer with
+analytic anti-aliasing, and a zlib PNG writer. No Pillow in the
+grader image, so the entry brings its own drawing.
 """
 import math
 import os
+import struct
+import zlib
 
-from PIL import Image, ImageDraw
-
-S = 3                      # supersample factor
 W = H = 1024
-OUT = "/output/entry.png" if os.path.isdir("/output") else "entry.png"
+OUT_DIR = os.environ.get("MAKEFUN_OUTPUT_DIR") or (
+    "/output" if os.path.isdir("/output") else ".")
+OUT = os.path.join(OUT_DIR, "entry.png")
 
 INK = (26, 30, 58)
 NIGHT = (11, 16, 40)
@@ -43,37 +47,121 @@ def lerp(a, b, t):
 
 class Canvas:
     def __init__(self):
-        self.img = Image.new("RGB", (W * S, H * S), NIGHT)
-        self.d = ImageDraw.Draw(self.img, "RGBA")
+        self.px = bytearray(W * H * 3)
 
-    def box(self, b):
-        return [v * S for v in b]
+    def blend(self, x, y, color, cov):
+        if cov <= 0:
+            return
+        if len(color) == 4:
+            cov *= color[3] / 255.0
+        i = (y * W + x) * 3
+        if cov >= 1:
+            self.px[i:i + 3] = bytes(color[:3])
+        else:
+            inv = 1 - cov
+            self.px[i] = int(color[0] * cov + self.px[i] * inv)
+            self.px[i + 1] = int(color[1] * cov + self.px[i + 1] * inv)
+            self.px[i + 2] = int(color[2] * cov + self.px[i + 2] * inv)
 
-    def pts(self, p):
-        return [(x * S, y * S) for x, y in p]
+    def paint(self, bbox, dist_fn, fill, outline=None, width=6, clip=None):
+        x0 = max(0, int(math.floor(bbox[0])) - 2)
+        y0 = max(0, int(math.floor(bbox[1])) - 2)
+        x1 = min(W - 1, int(math.ceil(bbox[2])) + 2)
+        y1 = min(H - 1, int(math.ceil(bbox[3])) + 2)
+        if clip:
+            x0, y0 = max(x0, clip[0]), max(y0, clip[1])
+            x1, y1 = min(x1, clip[2]), min(y1, clip[3])
+        half = width / 2.0
+        for y in range(y0, y1 + 1):
+            for x in range(x0, x1 + 1):
+                d = dist_fn(x + 0.5, y + 0.5)
+                if fill is not None:
+                    self.blend(x, y, fill, min(1.0, max(0.0, 0.5 - d)))
+                if outline is not None:
+                    cov = min(1.0, max(0.0, half + 0.5 - abs(d)))
+                    self.blend(x, y, outline, cov)
+
+    def rows(self, x0, x1, y0, y1, color_fn):
+        for y in range(y0, y1):
+            row = bytes(color_fn(y)) * (x1 - x0)
+            i = (y * W + x0) * 3
+            self.px[i:i + len(row)] = row
 
     def rr(self, b, r, fill, outline=INK, width=6):
-        self.d.rounded_rectangle(self.box(b), r * S, fill=fill,
-                                 outline=outline, width=width * S)
+        cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+        hx, hy = (b[2] - b[0]) / 2 - r, (b[3] - b[1]) / 2 - r
 
-    def ell(self, b, fill, outline=INK, width=6):
-        self.d.ellipse(self.box(b), fill=fill, outline=outline,
-                       width=width * S)
+        def dist(x, y):
+            qx = abs(x - cx) - hx
+            qy = abs(y - cy) - hy
+            ax, ay = max(qx, 0.0), max(qy, 0.0)
+            return math.hypot(ax, ay) + min(max(qx, qy), 0.0) - r
+        self.paint(b, dist, fill, outline, width)
+
+    def ell(self, b, fill, outline=INK, width=6, clip=None):
+        cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+        rx, ry = (b[2] - b[0]) / 2, (b[3] - b[1]) / 2
+
+        def dist(x, y):
+            dx, dy = x - cx, y - cy
+            q = math.hypot(dx / rx, dy / ry)
+            if q == 0:
+                return -min(rx, ry)
+            grad = math.hypot(dx / (rx * rx), dy / (ry * ry)) / q
+            return (q - 1.0) / grad
+        self.paint(b, dist, fill, outline, width, clip=clip)
 
     def poly(self, p, fill, outline=INK, width=6):
-        self.d.polygon(self.pts(p), fill=fill)
-        if outline:
-            self.d.line(self.pts(p + [p[0]]), fill=outline,
-                        width=width * S, joint="curve")
+        xs = [q[0] for q in p]
+        ys = [q[1] for q in p]
+        edges = list(zip(p, p[1:] + [p[0]]))
+
+        def dist(x, y):
+            inside = False
+            dmin = 1e9
+            for (ax, ay), (bx, by) in edges:
+                if (ay > y) != (by > y):
+                    if x < (bx - ax) * (y - ay) / (by - ay) + ax:
+                        inside = not inside
+                vx, vy = bx - ax, by - ay
+                t = max(0.0, min(1.0, ((x - ax) * vx + (y - ay) * vy) /
+                                 (vx * vx + vy * vy or 1)))
+                dmin = min(dmin, math.hypot(x - ax - t * vx, y - ay - t * vy))
+            return -dmin if inside else dmin
+        self.paint([min(xs), min(ys), max(xs), max(ys)], dist,
+                   fill, outline, width)
 
     def line(self, p, fill=INK, width=8):
-        self.d.line(self.pts(p), fill=fill, width=width * S, joint="curve")
-        for x, y in (p[0], p[-1]):
-            r = width / 2
-            self.d.ellipse(self.box([x - r, y - r, x + r, y + r]), fill=fill)
+        for a, b in zip(p, p[1:]):
+            vx, vy = b[0] - a[0], b[1] - a[1]
+            ln = vx * vx + vy * vy or 1
+
+            def dist(x, y, a=a, vx=vx, vy=vy, ln=ln):
+                t = max(0.0, min(1.0, ((x - a[0]) * vx + (y - a[1]) * vy) / ln))
+                return math.hypot(x - a[0] - t * vx, y - a[1] - t * vy) \
+                    - width / 2.0
+            pad = width / 2 + 2
+            self.paint([min(a[0], b[0]) - pad, min(a[1], b[1]) - pad,
+                        max(a[0], b[0]) + pad, max(a[1], b[1]) + pad],
+                       dist, fill)
 
     def arc(self, b, a0, a1, fill=INK, width=7):
-        self.d.arc(self.box(b), a0, a1, fill=fill, width=width * S)
+        cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+        rx, ry = (b[2] - b[0]) / 2, (b[3] - b[1]) / 2
+
+        def dist(x, y):
+            dx, dy = x - cx, y - cy
+            ang = math.degrees(math.atan2(dy, dx)) % 360
+            if not (a0 <= ang <= a1):
+                return 1e9
+            q = math.hypot(dx / rx, dy / ry)
+            if q == 0:
+                return 1e9
+            grad = math.hypot(dx / (rx * rx), dy / (ry * ry)) / q
+            return abs(q - 1.0) / grad - width / 2.0
+        pad = width / 2 + 2
+        self.paint([b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad],
+                   dist, fill)
 
     def eye(self, cx, cy, r=17, look=(0, 0), wide=False):
         self.ell([cx - r, cy - r, cx + r, cy + r], WHITE, width=5)
@@ -85,17 +173,33 @@ class Canvas:
                  WHITE, outline=None)
 
     def shadow(self, cx, cy, rx, ry, alpha=70):
-        self.d.ellipse(self.box([cx - rx, cy - ry, cx + rx, cy + ry]),
-                       fill=(90, 60, 30, alpha))
+        self.ell([cx - rx, cy - ry, cx + rx, cy + ry],
+                 (90, 60, 30, alpha), outline=None)
+
+    def save(self, path):
+        raw = bytearray()
+        stride = W * 3
+        for y in range(H):
+            raw.append(0)
+            raw += self.px[y * stride:(y + 1) * stride]
+
+        def chunk(tag, data):
+            return (struct.pack(">I", len(data)) + tag + data +
+                    struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+        png = (b"\x89PNG\r\n\x1a\n" +
+               chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)) +
+               chunk(b"IDAT", zlib.compress(bytes(raw), 6)) +
+               chunk(b"IEND", b""))
+        with open(path, "wb") as f:
+            f.write(png)
+        return len(png)
 
 
 def draw():
     c = Canvas()
-    d = c.d
 
     # night background, stars, moon
-    for y in range(H):
-        d.line([(0, y * S), (W * S, y * S)], fill=lerp(NIGHT, NIGHT2, y / H))
+    c.rows(0, W, 0, H, lambda y: lerp(NIGHT, NIGHT2, y / H))
     for x, y, r in [(60, 300, 4), (95, 560, 3), (55, 800, 4), (130, 120, 3),
                     (960, 90, 3), (70, 950, 3)]:
         c.ell([x - r, y - r, x + r, y + r], (255, 240, 190), outline=None)
@@ -113,25 +217,14 @@ def draw():
 
     # fridge body + warm interior gradient
     c.rr([150, 70, 880, 965], 42, FRAME, width=8)
-    for i in range(0, 820, 4):
-        y = 105 + i
-        d.rectangle([188 * S, y * S, 842 * S, (y + 4) * S],
-                    fill=lerp(WARM_T, WARM_B, i / 820))
-    c.rr([185, 102, 845, 928], 30, None, outline=FRAME_D, width=5)
+    c.rows(188, 842, 105, 925,
+           lambda y: lerp(WARM_T, WARM_B, (y - 105) / 820))
 
-    # bulb glow, clipped to the interior
-    glow = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
-    gd = ImageDraw.Draw(glow)
+    # bulb glow, inside the interior only
     for r, a in [(300, 34), (230, 46), (165, 60), (105, 78)]:
-        gd.ellipse(c.box([515 - r, 175 - r * 0.66, 515 + r, 175 + r * 0.66]),
-                   fill=(255, 250, 200, a))
-    mask = Image.new("L", (W * S, H * S), 0)
-    ImageDraw.Draw(mask).rounded_rectangle(c.box([185, 102, 845, 928]),
-                                           30 * S, fill=255)
-    c.img.paste(Image.alpha_composite(c.img.convert("RGBA"), glow),
-                (0, 0), mask)
-    c.d = ImageDraw.Draw(c.img, "RGBA")
-    d = c.d
+        c.ell([515 - r, 175 - r * 0.66, 515 + r, 175 + r * 0.66],
+              (255, 250, 200, a), outline=None, clip=(188, 105, 842, 925))
+    c.rr([185, 102, 845, 928], 30, None, outline=FRAME_D, width=5)
     c.ell([488, 118, 542, 168], (255, 252, 220), width=5)
     c.rr([500, 100, 530, 124], 6, INK)
 
@@ -147,13 +240,13 @@ def draw():
         x2 = 275 + 58 * math.sin(math.radians(ang))
         y2 = 221 - 58 * math.cos(math.radians(ang))
         c.line([(x1, y1), (x2, y2)], width=5)
-    c.line([(275, 221), (275, 176)], width=10)          # minute: up
+    c.line([(275, 221), (275, 176)], width=10)           # minute: up
     c.line([(275, 221), (318, 221)], fill=CHERRY, width=12)  # hour: three
     c.ell([266, 212, 284, 230], INK, outline=None)
 
     # eggs peeking from their carton, top shelf
     c.shadow(715, 372, 115, 13)
-    for i, ex in enumerate((648, 700, 752, 800)):
+    for ex in (648, 700, 752, 800):
         c.ell([ex - 27, 252, ex + 27, 322], WHITE, width=5)
         c.eye(ex - 11, 292, 10, look=(-3, 3))
         c.eye(ex + 11, 292, 10, look=(-3, 3))
@@ -172,7 +265,7 @@ def draw():
     c.shadow(292, 612, 82, 13)
     c.poly([(228, 448), (292, 398), (356, 448)], WHITE)
     c.rr([228, 448, 356, 608], 14, WHITE)
-    c.d.rectangle(c.box([228, 520, 356, 562]), fill=MILK_BLUE)
+    c.rows(232, 352, 520, 562, lambda y: MILK_BLUE)
     # guard cap perched on the carton peak, roof fold stays visible
     c.line([(292, 398), (292, 448)], fill=FRAME_D, width=5)
     c.arc([252, 384, 332, 436], 180, 360, fill=INK, width=20)
@@ -180,7 +273,7 @@ def draw():
     c.ell([280, 404, 304, 428], GOLD, width=4)
     c.eye(266, 491, 15, look=(6, 2))
     c.eye(318, 491, 15, look=(6, 2))
-    c.line([(248, 466), (282, 476)], width=7)   # determined brows
+    c.line([(248, 466), (282, 476)], width=7)    # determined brows
     c.line([(336, 466), (302, 476)], width=7)
     c.line([(278, 578), (308, 578)], width=7)
     # arm + flashlight
@@ -192,8 +285,8 @@ def draw():
     c.shadow(752, 612, 78, 13)
     c.rr([688, 442, 816, 608], 20, (190, 235, 195))
     for px, py in [(722, 520), (758, 545), (788, 515)]:
-        c.ell([px - 17, py - 42, px + 17, py + 42], PICKLE, outline=PICKLE_D,
-              width=4)
+        c.ell([px - 17, py - 42, px + 17, py + 42], PICKLE,
+              outline=PICKLE_D, width=4)
     c.rr([700, 416, 804, 448], 9, INK)
     c.eye(728, 492, 15, look=(-5, 4), wide=True)
     c.eye(776, 492, 15, look=(-5, 4), wide=True)
@@ -202,14 +295,13 @@ def draw():
     c.ell([618, 588, 644, 614], PICKLE, width=5)
 
     # flashlight beam onto the cake
-    d.polygon(c.pts([(450, 508), (712, 682), (612, 884), (452, 542)]),
-              fill=(255, 232, 130, 150))
+    c.poly([(450, 508), (712, 682), (612, 884), (452, 542)],
+           (255, 220, 90, 185), outline=None)
 
     # the cake: focal point, pretending innocence
     c.shadow(505, 902, 255, 26, alpha=85)
     c.ell([252, 862, 758, 922], WHITE, width=6)       # plate
     c.ell([278, 598, 732, 900], PINK, width=8)        # body
-    # frosting drips along the top
     for fx, fr in [(352, 30), (414, 40), (484, 44), (554, 40), (618, 30)]:
         c.ell([fx - fr, 586, fx + fr, 586 + fr * 1.7], PINK_D, outline=None)
     c.arc([278, 598, 732, 900], 180, 360, fill=INK, width=8)
@@ -224,13 +316,13 @@ def draw():
         c.line([(578, ly), (670, ly)], fill=CHOCO, width=10)
     # cherries, one fallen
     for chx, chy in [(368, 606), (448, 588), (528, 588), (606, 606)]:
-        c.line([(chx, chy - 16), (chx + 12, chy - 34)], fill=PICKLE_D, width=6)
+        c.line([(chx, chy - 16), (chx + 12, chy - 34)], fill=PICKLE_D,
+               width=6)
         c.ell([chx - 19, chy - 19, chx + 19, chy + 19], CHERRY, width=5)
         c.ell([chx - 10, chy - 12, chx - 1, chy - 3], WHITE, outline=None)
     c.ell([318, 856, 350, 888], CHERRY, width=5)
     # halo, worn at a guilty angle
-    c.d.ellipse(c.box([412, 520, 532, 554]), outline=GOLD + (255,),
-                width=13 * S)
+    c.ell([412, 520, 532, 554], None, outline=GOLD, width=10)
     # face: eyes shut, whistling, crumbs give it away
     c.arc([372, 712, 428, 752], 15, 165, width=9)
     c.arc([458, 712, 514, 752], 15, 165, width=9)
@@ -244,8 +336,7 @@ def draw():
     # sweat drop
     c.poly([(648, 640), (632, 678), (664, 678)], MILK_BLUE, width=5)
     c.ell([632, 664, 664, 696], MILK_BLUE, width=5)
-    # shrugging arms
-    c.line([(292, 760), (232, 712)], width=13)
+    c.line([(292, 760), (232, 712)], width=13)        # shrugging arm
 
     # the served slice on its own plate, front right: the evidence
     c.shadow(782, 910, 105, 16, alpha=85)
@@ -267,9 +358,7 @@ def draw():
     c.rr([150, 70, 880, 965], 42, None, width=9)
     c.line([(852, 300), (852, 470)], fill=FRAME_D, width=15)
 
-    img = c.img.resize((W, H), Image.LANCZOS)
-    img.save(OUT, optimize=True)
-    print(OUT, os.path.getsize(OUT))
+    print(OUT, c.save(OUT))
 
 
 if __name__ == "__main__":
